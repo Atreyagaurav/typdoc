@@ -34,6 +34,7 @@ macro_rules! current_user {
 fn main() {
     iced::application(State::new, State::update, State::view)
         .font(icons::FONT)
+        .title("TypDoc - A Typst Based Document Format")
         .run()
         .unwrap()
 }
@@ -256,11 +257,21 @@ enum ExportFormat {
     Pdf,
     Svg,
     Png,
+    // Html,
 }
 
 impl ExportFormat {
     fn all() -> &'static [ExportFormat] {
         &[ExportFormat::Pdf, ExportFormat::Svg, ExportFormat::Png]
+    }
+
+    fn ext(&self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Svg => "svg",
+            Self::Png => "png",
+            // Self::Html => "html",
+        }
     }
 
     fn save_doc(
@@ -271,6 +282,13 @@ impl ExportFormat {
         pages: &Option<PageRanges>,
     ) {
         match self {
+            // ExportFormat::Html => {
+            //     let options = typst_html::HtmlOptions::default();
+            //     let pdf = typst_html::html(doc, &options).expect("Could not generate pdf.");
+            //     let filename = render_templ(&templ, vars, None);
+            //     std::fs::write(Path::new(&filename).with_extension("pdf"), pdf)
+            //         .expect("Could not write pdf.");
+            // }
             ExportFormat::Pdf => {
                 let options = typst_pdf::PdfOptions {
                     page_ranges: pages.clone(),
@@ -279,7 +297,7 @@ impl ExportFormat {
                 };
                 let pdf = typst_pdf::pdf(doc, &options).expect("Could not generate pdf.");
                 let filename = render_templ(&templ, vars, None);
-                std::fs::write(Path::new(&filename).with_extension("pdf"), pdf)
+                std::fs::write(Path::new(&filename).with_extension(self.ext()), pdf)
                     .expect("Could not write pdf.");
             }
             ExportFormat::Png => {
@@ -299,7 +317,7 @@ impl ExportFormat {
                     let pixmap = typst_render::render(page, &opt);
                     let filename = render_templ(&templ, vars, Some(i));
                     pixmap
-                        .save_png(Path::new(&filename).with_extension("png"))
+                        .save_png(Path::new(&filename).with_extension(self.ext()))
                         .unwrap();
                 }
             }
@@ -319,7 +337,7 @@ impl ExportFormat {
                     }
                     let svg = typst_svg::svg(page, &opt);
                     let filename = render_templ(&templ, vars, Some(i));
-                    std::fs::write(Path::new(&filename).with_extension("png"), svg).unwrap();
+                    std::fs::write(Path::new(&filename).with_extension(self.ext()), svg).unwrap();
                 }
             }
         }
@@ -348,11 +366,13 @@ enum Query {
     EditResource(String, text_editor::Content),
     ExportFile(ExportOptions),
     PreviewSettings(PreviewSettings),
+    Help,
+    Info,
 }
 
 impl Query {
     fn view<'a>(&'a self, alts: &'a [String]) -> Element<'a, Message> {
-        let (title, q): (&'static str, Element<_>) = match self {
+        let (title, q, yesno): (&'static str, Element<_>, bool) = match self {
             Query::NewAlternative(name, from) => (
                 "Add a new Alternative",
                 row![
@@ -361,6 +381,7 @@ impl Query {
                 ]
                 .width(Length::FillPortion(2))
                 .into(),
+                true,
             ),
             Query::RenameAlternative(old, name) => (
                 "Rename Alternative",
@@ -380,6 +401,7 @@ impl Query {
                 .spacing(20)
                 .width(Length::FillPortion(2))
                 .into(),
+                true,
             ),
             // Edit template goes to left pane, so this is never used
             Query::EditTemplate(_, _) => {
@@ -397,6 +419,7 @@ impl Query {
                 ]
                 .spacing(10)
                 .into(),
+                true,
             ),
             Query::EditDescription(content) => (
                 "Edit Description",
@@ -404,6 +427,7 @@ impl Query {
                     .on_action(Message::TextEditorAction)
                     .height(Length::Fill)
                     .into(),
+                true,
             ),
             Query::ExportFile(opt) => (
                 "Export File",
@@ -447,6 +471,7 @@ impl Query {
                 .width(Length::FillPortion(2))
                 .spacing(10)
                 .into(),
+                true,
             ),
             Query::PreviewSettings(settings) => (
                 "Preview Settings",
@@ -460,21 +485,38 @@ impl Query {
                 .spacing(20)
                 .width(Length::FillPortion(2))
                 .into(),
+                true,
+            ),
+            Query::Help => ("Help", column![
+		text("TypDoc is a Typst based document format, the document consists of a template (written in typst) with system variables that can be changed from the GUI. User can have multiple alternatives with different variables that can be edited separately. The document alternatives can be exported to PNGs, SVGs, and PDFs."),
+		// TODO: add info about variables, how to use them in template, alternatives, exports, PDF preview, etc
+		text("Typst is a markup language, similar to Markdown, \"designed to be as powerful as LaTeX while being much easier to learn and use.\" Its compiler is incremental and function calls are memoized for quick update of the document preview."),
+		text("Please refer to the typst website (https://typst.app/) for more details on typst and online manual. A PDF manual for typst 0.15.1 is distributed with this application."),
+	    ].spacing(10).into(), false),
+            Query::Info => (
+                "TypDoc - Typst Based Document Format",
+                row![text("help")].into(),
+                false,
             ),
         };
-        column![
-            text(title),
-            q,
+        let resolve_btns = if yesno {
             row![
                 button("Submit").on_press(Message::SubmitQuery),
                 horizontal(),
                 button("Cancel").on_press(Message::CancelQuery)
             ]
             .spacing(25)
-        ]
-        .spacing(10)
-        .padding(30)
-        .into()
+        } else {
+            row![
+                horizontal(),
+                button("Close").on_press(Message::CancelQuery),
+                horizontal()
+            ]
+        };
+        column![text(title), q, resolve_btns]
+            .spacing(10)
+            .padding(30)
+            .into()
     }
 }
 
@@ -488,6 +530,8 @@ enum Message {
     RefreshPage,
     SubmitQuery,
     CancelQuery,
+    OpenHelp,
+    OpenInfo,
     EditTemplate,
     PreviewSettings,
     TemplateEditorAction(Action),
@@ -870,6 +914,7 @@ impl State {
                     Query::PreviewSettings(set) => {
                         self.pix_pt = set.pix_pt;
                     }
+                    Query::Help | Query::Info => return Task::none(),
                 };
                 return Task::done(Message::RefreshPage);
             }
@@ -995,6 +1040,12 @@ impl State {
                 if let Some(alt) = &self.alternative {
                     self.query = Some(Query::RenameAlternative(alt.to_string(), alt.to_string()));
                 }
+            }
+            Message::OpenHelp => {
+                self.query = Some(Query::Help);
+            }
+            Message::OpenInfo => {
+                self.query = Some(Query::Info);
             }
             Message::PreviewSettings => {
                 self.query = Some(Query::PreviewSettings(PreviewSettings {
@@ -1128,12 +1179,25 @@ impl State {
     }
 
     fn view<'a>(&'a self) -> Element<'a, Message> {
-        vertical_split(
-            self.left_pane(),
-            self.right_pane(),
-            self.split_at,
-            Message::SplitMoved,
-        )
+        column![
+            vertical_split(
+                self.left_pane(),
+                self.right_pane(),
+                self.split_at,
+                Message::SplitMoved,
+            ),
+            row![
+                tooltip(
+                    mouse_area(text("TypDoc v1.0 (typst 0.15.1)")).on_press(Message::OpenInfo),
+                    "Click for more information about the program",
+                    tooltip::Position::Top
+                )
+                .style(container::rounded_box),
+                horizontal(),
+                text("© 2026 Gaurav Atreya")
+            ]
+            .padding(5)
+        ]
         .into()
     }
 
@@ -1235,6 +1299,7 @@ impl State {
                         "Open Project",
                         Some(Message::OpenProject)
                     ),
+                    icons::action(icons::help_icon(), "Open Help", Some(Message::OpenHelp)),
                     horizontal(),
                     icons::action(
                         icons::download_icon(),
