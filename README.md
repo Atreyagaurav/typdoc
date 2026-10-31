@@ -21,4 +21,3 @@ The GUI contains a simple interface to edit variables, add more alternatives the
 - upload directories as resources (might be complicated)
 - keep directory tree as resource
 - Import/Export a compilable typst project from/to ZIP file
-

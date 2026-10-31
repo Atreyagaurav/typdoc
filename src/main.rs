@@ -8,8 +8,9 @@ use iced::widget::{
 use iced::{Color, Length, Task};
 use iced_palace::widget::{ellipsized_text, labeled_slider};
 use iced_split::vertical_split;
-use indexmap::{IndexMap, map::MutableEntryKey};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::{fs::File, path::Path};
@@ -51,12 +52,17 @@ struct CurrentlyEditing {
     value: String,
 }
 
+// struct ApplicationSettings {
+//     zoom_increment: f32,
+//     dark_mode: bool,
+//     // anything else
+// }
+
 struct State {
     filepath: Option<PathBuf>,
     project: Project,
     engine: Option<TypstEngine<TypstTemplateMainFile>>,
     document: Option<PagedDocument>,
-    alternative: Option<String>,
     editing: Option<CurrentlyEditing>,
     page: Result<image::Allocation, error::TypstError>,
     curr_page: usize,
@@ -72,7 +78,6 @@ impl Default for State {
             project: Project::default(),
             engine: None,
             document: None,
-            alternative: None,
             editing: None,
             page: Err(error::TypstError::default()),
             curr_page: 0,
@@ -140,15 +145,6 @@ impl State {
             _ => None,
         }
     }
-
-    fn variables(&self) -> &IndexMap<String, Variable> {
-        let alt = if let Some(alt) = &self.alternative {
-            &self.project.alternatives[alt]
-        } else {
-            &self.project.variables
-        };
-        &alt.variables
-    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -205,7 +201,7 @@ fn parse_templ(name: &str) -> Vec<TemplatePart<'_>> {
 
 fn render_templ(
     parts: &[TemplatePart],
-    variables: &IndexMap<String, Variable>,
+    variables: &IndexMap<&str, &str>,
     page: Option<usize>,
 ) -> String {
     let mut result = String::new();
@@ -215,9 +211,8 @@ fn render_templ(
             TemplatePart::Var(v) => result.push_str(
                 &variables
                     .get(*v)
-                    .map(|x| x.value.clone())
                     // maybe give error message if variable not found
-                    .unwrap_or(format!("{{{v}}}")),
+                    .unwrap_or(v),
             ),
             TemplatePart::Page(v, p) => {
                 if let Some(num) = page {
@@ -277,7 +272,7 @@ impl ExportFormat {
     fn save_doc(
         &self,
         mut templ: Vec<TemplatePart>,
-        vars: &IndexMap<String, Variable>,
+        vars: &IndexMap<&str, &str>,
         doc: &PagedDocument,
         pages: &Option<PageRanges>,
     ) {
@@ -539,6 +534,7 @@ enum Message {
     QueryStringEdit(String),
     QueryString2Edit(String),
     QueryDropDownChanged(String),
+    NewTextResource,
     ResourceTypeChanged(usize, ResourceType),
     QueryCheckboxToggle(bool),
     QueryPixPtChange(f64),
@@ -590,51 +586,14 @@ impl State {
                 EditableVariable::VariableName => {
                     // change name; if defaults rename the variable in all alternatives
                     // TODO: it should only happen when we're on defaults
-                    let val = editing.value.trim();
-
-                    if let Some(alt) = &self.alternative {
-                        if !self.project.alternatives[alt].set_name(editing.index, val) {
-                            false
-                        } else {
-                            self.editing = Some(editing);
-                            true
-                        }
-                    } else {
-                        let old = self
-                            .project
-                            .variables
-                            .variables
-                            .get_index(editing.index)
-                            .map(|(k, _)| k.to_string())
-                            .unwrap_or_default();
-                        if !self.project.variables.set_name(editing.index, val) {
-                            self.editing = Some(editing);
-                            return false;
-                        }
-                        for alt in self.project.alternatives.values_mut() {
-                            alt.rename(&old, val);
-                        }
-                        true
-                    }
+                    self.project
+                        .variables
+                        .rename_var(editing.index, editing.value.trim())
                 }
-                EditableVariable::VariableValue => {
-                    // change value; simply replace the value
-                    let alt = if let Some(alt) = &self.alternative {
-                        &mut self.project.alternatives[alt]
-                    } else {
-                        &mut self.project.variables
-                    };
-                    if let Some((_, v)) = alt.variables.get_index_mut(editing.index) {
-                        if v.value != editing.value {
-                            v.value = editing.value;
-                            v.last_modified = Utc::now();
-                            v.modified_by = current_user!();
-                        }
-                        true
-                    } else {
-                        true
-                    }
-                }
+                EditableVariable::VariableValue => self
+                    .project
+                    .variables
+                    .set_variable_value(editing.index, editing.value),
                 EditableVariable::ResourceName => {
                     if self
                         .project
@@ -719,6 +678,25 @@ impl State {
                     });
                 }
             }
+            Message::NewTextResource => {
+                if self.project.resources.contains_key("resource.txt") {
+                    for i in 1.. {
+                        let fname = format!("resource-{i}.txt");
+                        if self.project.resources.contains_key(&fname) {
+                            continue;
+                        }
+                        self.project
+                            .resources
+                            .insert(fname.clone(), Resource::new(fname.into(), vec![]));
+                        break;
+                    }
+                } else {
+                    self.project.resources.insert(
+                        "resource.txt".into(),
+                        Resource::new("resource.txt".into(), vec![]),
+                    );
+                }
+            }
             Message::DownloadResourceTo(ind, Some(path)) => {
                 std::fs::write(
                     path,
@@ -738,17 +716,7 @@ impl State {
                     .replace(self.project.typst_engine(self.project.template.clone()));
             }
             Message::RefreshPage => {
-                let alt = if let Some(alt) = &self.alternative {
-                    &self.project.alternatives[alt]
-                } else {
-                    &self.project.variables
-                };
-                let vars: Dict = alt
-                    .variables
-                    .iter()
-                    .map(|(k, v)| (k.as_str().into(), Value::Str(v.value.clone().into())))
-                    .collect();
-
+                let vars = self.project.variables.typst_dict();
                 let output = if let Some((cont, _)) = self.edit_template() {
                     let eng = self.project.typst_engine(cont.text());
                     error::compile_typst(&eng, vars)
@@ -854,12 +822,10 @@ impl State {
                 };
                 match q {
                     Query::NewAlternative(name, from) => {
-                        self.project.add_alternative(name.clone(), from);
-                        self.alternative = Some(name)
+                        self.project.variables.new_alternative(name, from);
                     }
                     Query::RenameAlternative(old, name) => {
-                        self.project.rename_alternative(&old, name.clone());
-                        self.alternative = Some(name)
+                        self.project.variables.rename_alt(&old, &name);
                     }
                     Query::EditTemplate(content, _) => {
                         self.project.template = content.text();
@@ -876,23 +842,20 @@ impl State {
                     Query::ExportFile(opt) => {
                         let pages = parse_pages(opt.pages.trim());
                         if opt.export_all {
-                            let variables =
-                                self.project.alternatives.values().map(|a| &a.variables);
-                            for alt_vars in variables {
-                                let vars: Dict = alt_vars
-                                    .iter()
-                                    .map(|(k, v)| {
-                                        (k.as_str().into(), Value::Str(v.value.clone().into()))
-                                    })
-                                    .collect();
-
+                            for (vars, vars_str) in self
+                                .project
+                                .variables
+                                .all_alts_typst_dict()
+                                .into_iter()
+                                .zip(self.project.variables.all_alts_str_dict())
+                            {
                                 let eng = self.engine.get_or_insert_with(|| {
                                     self.project.typst_engine(self.project.template.clone())
                                 });
+                                let templ = parse_templ(&opt.filename);
                                 match eng.compile_with_input(vars).output {
                                     Ok(doc) => {
-                                        let templ = parse_templ(&opt.filename);
-                                        opt.format.save_doc(templ, alt_vars, &doc, &pages);
+                                        opt.format.save_doc(templ, &vars_str, &doc, &pages);
                                     }
                                     Err(e) => {
                                         eprintln!("Error compiling: {e:?}");
@@ -903,7 +866,12 @@ impl State {
                         } else {
                             if let Some(d) = &self.document {
                                 let templ = parse_templ(&opt.filename);
-                                opt.format.save_doc(templ, self.variables(), d, &pages);
+                                opt.format.save_doc(
+                                    templ,
+                                    &self.project.variables.str_dict(),
+                                    d,
+                                    &pages,
+                                );
                             }
                         }
                         // update this for next time; doing it this
@@ -1027,17 +995,17 @@ impl State {
                 self.project.metadata.description = desc;
             }
             Message::ShowDefault => {
-                self.alternative = None;
+                self.project.variables.current = None;
                 return Task::done(Message::RefreshPage);
             }
             Message::NewAlternative => {
                 self.query = Some(Query::NewAlternative(
                     String::new(),
-                    self.alternative.clone(),
+                    self.project.variables.current.clone(),
                 ));
             }
             Message::RenameAlternative => {
-                if let Some(alt) = &self.alternative {
+                if let Some(alt) = &self.project.variables.current {
                     self.query = Some(Query::RenameAlternative(alt.to_string(), alt.to_string()));
                 }
             }
@@ -1088,7 +1056,7 @@ impl State {
             }
             Message::AlternativeSelect(alt) => {
                 if self.finish_editing() {
-                    self.alternative = Some(alt);
+                    self.project.variables.current = Some(alt);
                     return Task::done(Message::RefreshPage);
                 }
             }
@@ -1112,17 +1080,13 @@ impl State {
                 if self.editing.is_none() {
                     self.editing = Some(CurrentlyEditing {
                         variable: EditableVariable::VariableName,
-                        index: self.project.variables.variables.len(),
+                        index: self.project.variables.defaults.len(),
                         value: String::new(),
                     });
                     self.project
                         .variables
-                        .variables
+                        .defaults
                         .insert(String::new(), Variable::default());
-
-                    for alt in self.project.alternatives.values_mut() {
-                        alt.variables.insert(String::new(), Variable::default());
-                    }
                     return focus("currentEdit");
                 }
             }
@@ -1145,17 +1109,8 @@ impl State {
             Message::StartEdit(ind, key) => {
                 self.finish_editing();
                 if self.editing.is_none() {
-                    let alt = if let Some(alt) = &self.alternative {
-                        &self.project.alternatives[alt]
-                    } else {
-                        &self.project.variables
-                    };
-                    if let Some((k, v)) = alt.variables.get_index(ind) {
-                        let val = if key {
-                            k.to_string()
-                        } else {
-                            v.value.to_string()
-                        };
+                    if let Some((k, v)) = self.project.variables.keyval_at_index(ind) {
+                        let val = if key { k.to_string() } else { v.to_string() };
                         self.editing = Some(CurrentlyEditing {
                             variable: if key {
                                 EditableVariable::VariableName
@@ -1246,6 +1201,11 @@ impl State {
                             .on_submit(Message::SubmitVariableEdit)
                             .width(Length::FillPortion(2))
                             .into(),
+                        _ if self.query.is_some() => container(ellipsized_text(k))
+                            .padding(5)
+                            .style(container::bordered_box)
+                            .width(Length::FillPortion(2))
+                            .into(),
                         _ => mouse_area(
                             container(ellipsized_text(k))
                                 .padding(5)
@@ -1264,7 +1224,7 @@ impl State {
                         icons::action(
                             icons::pencil_icon(),
                             "Edit",
-                            (v.valid_text && self.query.is_none())
+                            (v.valid_text && self.query.is_none() && self.editing.is_none())
                                 .then(|| Message::EditResource(i))
                         ),
                         pick_list(ResourceType::all(), v.ty.clone(), move |t| {
@@ -1366,8 +1326,8 @@ impl State {
                     ellipsized_text("Alternative:").width(Length::FillPortion(1)),
                     row![
                         pick_list(
-                            self.project.alt_list.as_ref(),
-                            self.alternative.as_ref(),
+                            self.project.variables.alt_list.as_ref(),
+                            self.project.variables.current.as_ref(),
                             Message::AlternativeSelect
                         )
                         .placeholder("Default")
@@ -1375,7 +1335,7 @@ impl State {
                         icons::action(
                             icons::pencil_icon(),
                             "Edit Alternative",
-                            (self.alternative.is_some() && self.query.is_none())
+                            (self.project.variables.current.is_some() && self.query.is_none())
                                 .then(|| Message::RenameAlternative)
                         ),
                         icons::action(
@@ -1403,17 +1363,19 @@ impl State {
                 ]
                 .spacing(5),
                 container(
-                    scrollable(match &self.alternative {
-                        Some(alt) => self.project.alternatives[alt].view(&self.editing, false),
-                        None => self.project.variables.view(&self.editing, true),
-                    })
-                    .height(Length::FillPortion(1))
+                    scrollable(self.project.variables.view(&self.editing))
+                        .height(Length::FillPortion(1))
                 )
                 .style(container::bordered_box)
                 .padding(5),
                 row![
                     text("Resources"),
                     horizontal().width(Length::Fill),
+                    icons::action(
+                        icons::add_new_icon(),
+                        "Create a new text resource",
+                        Some(Message::NewTextResource)
+                    ),
                     icons::action(
                         icons::upload_icon(),
                         "Upload Resources",
@@ -1446,7 +1408,7 @@ impl State {
 
     fn right_pane<'a>(&'a self) -> Element<'a, Message> {
         if let Some(query) = self.non_template_query() {
-            query.view(&self.project.alt_list)
+            query.view(&self.project.variables.alt_list)
         } else {
             column![
                 row![
@@ -1509,60 +1471,31 @@ impl State {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct TypDocVersion(usize, usize);
+
+impl Default for TypDocVersion {
+    fn default() -> Self {
+        TypDocVersion(
+            env!("CARGO_PKG_VERSION_MAJOR").parse::<usize>().unwrap(),
+            env!("CARGO_PKG_VERSION_MINOR").parse::<usize>().unwrap(),
+        )
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Project {
+    version: TypDocVersion,
     metadata: Metadata,
     #[serde(skip)]
     template: String,
     template_info: TemplateInfo,
-    variables: Alternative,
+    variables: Variables,
     resources: IndexMap<String, Resource>,
-    alternatives: IndexMap<String, Alternative>,
     export_options: Option<ExportOptions>,
-    // redundancy for the pick_list
-    alt_list: Vec<String>,
 }
 
 impl Project {
-    fn add_alternative(&mut self, name: String, from: Option<String>) {
-        if self.alternatives.contains_key(&name) {
-            return;
-        }
-
-        let mut old = match from {
-            Some(f) => self.alternatives[&f].clone(),
-            None => self.variables.clone(),
-        };
-        old.name = name.clone();
-        self.alternatives.insert(name.clone(), old);
-        self.alt_list.push(name);
-    }
-
-    fn rename_alternative(&mut self, old: &str, name: String) -> bool {
-        if self.alternatives.contains_key(&name) {
-            return false;
-        }
-        if let Some(index) = self.alternatives.get_index_of(old) {
-            if self
-                .alternatives
-                .replace_index(index, name.clone())
-                .is_err()
-            {
-                return false;
-            }
-            match self.alternatives.get_index_entry(index) {
-                Some(mut f) => {
-                    *f.key_mut() = name.clone();
-                    self.alt_list[index] = name;
-                    true
-                }
-                None => false,
-            }
-        } else {
-            false
-        }
-    }
-
     fn add_resource(&mut self, filename: PathBuf) {
         let fname = filename.file_name().unwrap().to_string_lossy().to_string();
         let mut file = std::fs::File::open(&filename).unwrap();
@@ -1655,18 +1588,23 @@ impl Project {
     // export alternatives as CSV with values
     fn export_csv(&self, filename: PathBuf) {
         let mut w = csv::Writer::from_path(filename).unwrap();
-        let mut fields: Vec<String> = self.variables.variables.keys().cloned().collect();
+        let mut fields: Vec<String> = self.variables.defaults.keys().cloned().collect();
         fields.insert(0, "".into());
         _ = w.write_record(&fields);
-        fn write_vals(w: &mut csv::Writer<File>, vals: &IndexMap<String, Variable>, name: &str) {
-            let mut fields: Vec<String> = vals.values().map(|v| v.value.clone()).collect();
-            fields.insert(0, name.to_string());
+        fn write_vals(w: &mut csv::Writer<File>, vals: &IndexMap<&str, &str>, name: &str) {
+            let mut fields: Vec<&str> = vals.values().map(|s| *s).collect();
+            fields.insert(0, name);
             _ = w.write_record(fields);
         }
 
-        write_vals(&mut w, &self.variables.variables, "");
-        for (name, alt) in &self.alternatives {
-            write_vals(&mut w, &alt.variables, name);
+        write_vals(&mut w, &self.variables.default_str_dict(), "");
+        for (name, alt) in self
+            .variables
+            .alternatives
+            .keys()
+            .zip(self.variables.all_alts_str_dict())
+        {
+            write_vals(&mut w, &alt, name);
         }
     }
 
@@ -1676,27 +1614,26 @@ impl Project {
         let mut rdr = csv::Reader::from_path(filename).unwrap();
         if let Ok(headers) = rdr.headers() {
             let fields: Vec<String> = headers.deserialize(None).unwrap();
-            self.alternatives.clear();
-            self.alt_list.clear();
+            self.variables.alternatives.clear();
+            self.variables.alt_list.clear();
             for result in rdr.records() {
                 let record = result.unwrap();
                 let row: Vec<String> = record.deserialize(None).unwrap();
                 let name = row[0].trim().to_string();
-                let variables: IndexMap<String, Variable> = fields
+                let variables = fields
                     .iter()
                     .zip(row.into_iter())
                     .skip(if fields[0].is_empty() { 1 } else { 0 })
-                    .map(|(k, v)| (k.to_string(), Variable::new(k.to_string(), v)))
-                    .collect();
-                let alt = Alternative {
-                    name: name.clone(),
-                    variables,
-                };
+                    .map(|(k, v)| (k.to_string(), Variable::new(v)));
+                let alt = variables;
                 if name.is_empty() || name == "Default" {
-                    self.variables = alt;
+                    self.variables.defaults = alt.collect();
                 } else {
-                    self.alternatives.insert(name.clone(), alt);
-                    self.alt_list.push(name);
+                    self.variables.alternatives.insert(
+                        name.clone(),
+                        alt.filter(|(_, v)| !v.value.is_empty()).collect(),
+                    );
+                    self.variables.alt_list.push(name);
                 }
             }
         }
@@ -1805,23 +1742,194 @@ struct Metadata {
     last_modified: DateTime<Utc>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Alternative {
-    name: String,
-    variables: IndexMap<String, Variable>,
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Variables {
+    defaults: IndexMap<String, Variable>,
+    alternatives: IndexMap<String, HashMap<String, Variable>>,
+    // redundancy for the pick_list
+    alt_list: Vec<String>,
+    current: Option<String>,
 }
 
-impl Default for Alternative {
-    fn default() -> Self {
-        Self {
-            name: "Base".to_string(),
-            variables: IndexMap::new(),
+impl Variables {
+    fn new_alternative(&mut self, name: String, from: Option<String>) -> bool {
+        if self.alternatives.contains_key(&name) {
+            return false;
         }
+        if let Some(alt) = from {
+            // TODO since we're sending it from UI it shouldn't panic due to key error
+            self.alternatives
+                .insert(name.clone(), self.alternatives[&alt].clone());
+        } else {
+            self.alternatives.insert(name.clone(), HashMap::default());
+        }
+
+        self.alt_list.push(name.clone());
+        self.current = Some(name);
+        true
+    }
+
+    fn set_variable_value(&mut self, ind: usize, val: String) -> bool {
+        if let Some((name, v)) = self.defaults.get_index_mut(ind) {
+            if let Some(alt) = &self.current {
+                if val.is_empty() {
+                    // if the value is empty it means goto default
+                    self.alternatives[alt].remove(name);
+                    return true;
+                }
+                if let Some(v) = self.alternatives[alt].get_mut(name) {
+                    if v.value != val {
+                        v.value = val;
+                        v.last_modified = Utc::now();
+                        v.modified_by = current_user!();
+                    }
+                } else {
+                    // the alternative doesn't have that variable, insert it
+                    self.alternatives[alt].insert(name.to_string(), Variable::new(val));
+                }
+                return true;
+            } else {
+                if v.value != val {
+                    v.value = val;
+                    v.last_modified = Utc::now();
+                    v.modified_by = current_user!();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn rename_var(&mut self, index: usize, name: &str) -> bool {
+        if let Some(oldname) = self.defaults.get_index(index).map(|(k, _)| k.to_string()) {
+            if self.defaults.replace_index(index, name.to_string()).is_ok() {
+                let v = &mut self.defaults[name];
+                v.last_modified = Utc::now();
+                v.modified_by = current_user!();
+                // need to rename on all alts is it's present
+                for alt in self.alternatives.values_mut() {
+                    if let Some(val) = alt.remove(&oldname) {
+                        alt.insert(name.to_string(), val);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn rename_alt(&mut self, old: &str, new: &str) -> bool {
+        if old == new {
+            return true;
+        }
+
+        if self.alternatives.contains_key(new) {
+            // can't rename if another with same name exists
+            return false;
+        }
+
+        if let Some(index) = self.alternatives.get_index_of(old) {
+            if self
+                .alternatives
+                .replace_index(index, new.to_string())
+                .is_ok()
+            {
+                self.alt_list[index] = new.to_string();
+                if let Some(curr) = &self.current
+                    && curr == old
+                {
+                    self.current = Some(new.to_string());
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn keyval_at_index(&self, ind: usize) -> Option<(&str, &str)> {
+        if let Some(alt) = &self.current {
+            let vars = &self.alternatives[alt];
+            self.defaults
+                .get_index(ind)
+                .map(|(k, v)| (k.as_str().into(), vars.get(k).unwrap_or(v).value.as_str()))
+        } else {
+            self.defaults
+                .get_index(ind)
+                .map(|(k, v)| (k.as_str(), v.value.as_str()))
+        }
+    }
+
+    fn default_str_dict(&self) -> IndexMap<&str, &str> {
+        self.defaults
+            .iter()
+            .map(|(k, v)| (k.as_str().into(), v.value.as_str()))
+            .collect()
+    }
+
+    fn str_dict(&self) -> IndexMap<&str, &str> {
+        if let Some(alt) = &self.current {
+            let vars = &self.alternatives[alt];
+            self.defaults
+                .iter()
+                .map(|(k, v)| (k.as_str().into(), vars.get(k).unwrap_or(v).value.as_str()))
+                .collect()
+        } else {
+            self.default_str_dict()
+        }
+    }
+
+    fn typst_dict(&self) -> Dict {
+        if let Some(alt) = &self.current {
+            let vars = &self.alternatives[alt];
+            self.defaults
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().into(),
+                        Value::Str(vars.get(k).unwrap_or(v).value.clone().into()),
+                    )
+                })
+                .collect()
+        } else {
+            self.defaults
+                .iter()
+                .map(|(k, v)| (k.as_str().into(), Value::Str(v.value.clone().into())))
+                .collect()
+        }
+    }
+
+    fn all_alts_str_dict(&self) -> Vec<IndexMap<&str, &str>> {
+        self.alternatives
+            .values()
+            .map(|vars| {
+                self.defaults
+                    .iter()
+                    .map(|(k, v)| (k.as_str().into(), vars.get(k).unwrap_or(v).value.as_str()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn all_alts_typst_dict(&self) -> Vec<Dict> {
+        self.alternatives
+            .values()
+            .map(|vars| {
+                self.defaults
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.as_str().into(),
+                            Value::Str(vars.get(k).unwrap_or(v).value.clone().into()),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
 
-impl Alternative {
-    fn view<'a>(&'a self, edit: &Option<CurrentlyEditing>, default: bool) -> Element<'a, Message> {
+impl Variables {
+    fn view<'a>(&'a self, edit: &Option<CurrentlyEditing>) -> Element<'a, Message> {
         let edits = edit
             .as_ref()
             .map(|e| match &e.variable {
@@ -1830,133 +1938,27 @@ impl Alternative {
                 _ => None,
             })
             .flatten();
-
-        let mut vars: Vec<Element<_>> = if let Some((ind, key, val)) = edits {
-            self.variables
+        let mut vars: Vec<[Element<_>; 3]> = match self.current.as_ref() {
+            // just displying variables (default)
+            None => self
+                .defaults
                 .iter()
                 .enumerate()
                 .map(|(i, (k, v))| {
-                    if i == ind {
-                        if key {
-                            row![
-                                text_input("Name", val)
-                                    .id("currentEdit")
-                                    .on_input(Message::EditVariableField)
-                                    .on_submit(Message::SubmitVariableEdit)
-                                    .width(Length::FillPortion(1)),
-                                mouse_area(
-                                    container(ellipsized_text(&v.value))
-                                        .padding(5)
-                                        .style(container::bordered_box)
-                                        .width(Length::FillPortion(3))
-                                )
-                                .on_press(Message::StartEdit(i, false)),
-                                tooltip(
-                                    container(ellipsized_text(v.relative_time()))
-                                        .padding(5)
-                                        .style(container::bordered_box)
-                                        .width(Length::FillPortion(1)),
-                                    container(text(v.modified_by())).style(container::rounded_box),
-                                    tooltip::Position::Top,
-                                ),
-                            ]
-                            .spacing(10)
-                        } else {
-                            let var = container(ellipsized_text(k).style(if default {
-                                text::primary
-                            } else {
-                                text::secondary
-                            }))
-                            .padding(5)
-                            .style(container::bordered_box)
-                            .width(Length::FillPortion(1));
-                            let var: Element<_> = if default {
-                                mouse_area(var).on_press(Message::StartEdit(i, true)).into()
-                            } else {
-                                var.into()
-                            };
-                            row![
-                                var,
-                                text_input("Value", val)
-                                    .id("currentEdit")
-                                    .on_input(Message::EditVariableField)
-                                    .on_submit(Message::SubmitVariableEdit)
-                                    .width(Length::FillPortion(3)),
-                                tooltip(
-                                    container(ellipsized_text(v.relative_time()))
-                                        .padding(5)
-                                        .style(container::bordered_box)
-                                        .width(Length::FillPortion(1)),
-                                    container(text(v.modified_by())).style(container::rounded_box),
-                                    tooltip::Position::Top,
-                                ),
-                            ]
-                            .spacing(10)
-                        }
-                    } else {
-                        let var = container(ellipsized_text(k).style(if default {
-                            text::primary
-                        } else {
-                            text::secondary
-                        }))
+                    let var = container(ellipsized_text(k).style(text::primary))
                         .padding(5)
                         .style(container::bordered_box)
                         .width(Length::FillPortion(1));
-                        let var: Element<_> = if default {
-                            mouse_area(var).on_press(Message::StartEdit(i, true)).into()
-                        } else {
-                            var.into()
-                        };
-                        row![
-                            var,
-                            mouse_area(
-                                container(ellipsized_text(&v.value))
-                                    .padding(5)
-                                    .style(container::bordered_box)
-                                    .width(Length::FillPortion(3))
-                            )
-                            .on_press(Message::StartEdit(i, false)),
-                            tooltip(
-                                container(ellipsized_text(v.relative_time()))
-                                    .padding(5)
-                                    .style(container::bordered_box)
-                                    .width(Length::FillPortion(1)),
-                                container(text(v.modified_by())).style(container::rounded_box),
-                                tooltip::Position::Top,
-                            ),
-                        ]
-                        .spacing(10)
-                    }
-                    .into()
-                })
-                .collect()
-        } else {
-            self.variables
-                .iter()
-                .enumerate()
-                .map(|(i, (k, v))| {
-                    let var = container(ellipsized_text(k).style(if default {
-                        text::primary
-                    } else {
-                        text::secondary
-                    }))
-                    .padding(5)
-                    .style(container::bordered_box)
-                    .width(Length::FillPortion(1));
-                    let var: Element<_> = if default {
-                        mouse_area(var).on_press(Message::StartEdit(i, true)).into()
-                    } else {
-                        var.into()
-                    };
-                    row![
-                        var,
+                    [
+                        mouse_area(var).on_press(Message::StartEdit(i, true)).into(),
                         mouse_area(
-                            container(ellipsized_text(&v.value))
+                            container(ellipsized_text(&v.value).style(text::primary))
                                 .padding(5)
                                 .style(container::bordered_box)
-                                .width(Length::FillPortion(3))
+                                .width(Length::FillPortion(3)),
                         )
-                        .on_press(Message::StartEdit(i, false)),
+                        .on_press(Message::StartEdit(i, false))
+                        .into(),
                         tooltip(
                             container(ellipsized_text(v.relative_time()))
                                 .padding(5)
@@ -1964,35 +1966,100 @@ impl Alternative {
                                 .width(Length::FillPortion(1)),
                             container(text(v.modified_by())).style(container::rounded_box),
                             tooltip::Position::Top,
-                        ),
+                        )
+                        .into(),
                     ]
-                    .spacing(10)
-                    .into()
                 })
-                .collect()
-        };
-        if !self.variables.contains_key("") && default {
-            // If there is empty variable, then we can't add more empty ones
-            vars.push(
-                row![
-                    mouse_area(
-                        container(ellipsized_text("+ New").color(Color::WHITE.scale_alpha(0.4)))
+                .collect(),
+            // just displying variables (alternative)
+            Some(alt) => self
+                .defaults
+                .iter()
+                .enumerate()
+                .map(|(i, (k, vdef))| {
+                    let (contains, val) = self.alternatives[alt]
+                        .get(k)
+                        .map(|v| (true, v))
+                        .unwrap_or((false, vdef));
+                    [
+                        container(ellipsized_text(k).style(text::secondary))
                             .padding(5)
                             .style(container::bordered_box)
                             .width(Length::FillPortion(1))
-                    )
-                    .on_press(Message::NewVariable),
-                    container(horizontal())
-                        .padding(5)
-                        .width(Length::FillPortion(3)),
-                    container(horizontal())
-                        .padding(5)
-                        .width(Length::FillPortion(1)),
-                ]
-                .spacing(10)
-                .into(),
-            );
+                            .into(),
+                        mouse_area(
+                            container(ellipsized_text(&val.value).style(if contains {
+                                text::primary
+                            } else {
+                                text::secondary
+                            }))
+                            .padding(5)
+                            .style(container::bordered_box)
+                            .width(Length::FillPortion(3)),
+                        )
+                        .on_press(Message::StartEdit(i, false))
+                        .into(),
+                        tooltip(
+                            container(ellipsized_text(val.relative_time()))
+                                .padding(5)
+                                .style(container::bordered_box)
+                                .width(Length::FillPortion(1)),
+                            container(text(val.modified_by())).style(container::rounded_box),
+                            tooltip::Position::Top,
+                        )
+                        .into(),
+                    ]
+                })
+                .collect(),
+        };
+
+        if let Some((ind, key, val)) = edits {
+            if key {
+                vars[ind][0] = text_input("Name", val)
+                    .id("currentEdit")
+                    .on_input(Message::EditVariableField)
+                    .on_submit(Message::SubmitVariableEdit)
+                    .width(Length::FillPortion(1))
+                    .into();
+            } else {
+                vars[ind][1] = text_input("Value", val)
+                    .id("currentEdit")
+                    .on_input(Message::EditVariableField)
+                    .on_submit(Message::SubmitVariableEdit)
+                    .width(Length::FillPortion(3))
+                    .into();
+            }
         }
+
+        if !self.defaults.contains_key("") && self.current.is_none() {
+            // If there is empty variable, then we can't add more empty ones
+            vars.push([
+                mouse_area(
+                    container(ellipsized_text("+ New").color(Color::WHITE.scale_alpha(0.4)))
+                        .padding(5)
+                        .style(container::bordered_box)
+                        .width(Length::FillPortion(1)),
+                )
+                .on_press(Message::NewVariable)
+                .into(),
+                container(horizontal())
+                    .padding(5)
+                    .width(Length::FillPortion(3))
+                    .into(),
+                container(horizontal())
+                    .padding(5)
+                    .width(Length::FillPortion(1))
+                    .into(),
+            ]);
+        }
+        let vars: Vec<Element<_>> = vars
+            .into_iter()
+            .map(|r| {
+                iced::widget::Row::from_iter(r.into_iter())
+                    .spacing(10)
+                    .into()
+            })
+            .collect();
         iced::widget::Column::from_vec(vars)
             .width(Length::Fill)
             .spacing(5)
@@ -2000,50 +2067,8 @@ impl Alternative {
     }
 }
 
-impl Alternative {
-    fn new(name: String) -> Alternative {
-        Alternative {
-            name,
-            variables: IndexMap::new(),
-        }
-    }
-
-    fn set_name(&mut self, index: usize, name: &str) -> bool {
-        if self
-            .variables
-            .replace_index(index, name.to_string())
-            .is_ok()
-        {
-            let v = &mut self.variables[name];
-            if v.name != name {
-                v.name = name.to_string();
-                v.last_modified = Utc::now();
-                v.modified_by = current_user!();
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    fn rename(&mut self, old: &str, new: &str) {
-        if old == new {
-            return;
-        }
-        if let Some(index) = self.variables.get_index_of(old) {
-            if self.variables.replace_index(index, new.to_string()).is_ok() {
-                let v = &mut self.variables[new];
-                v.name = new.to_string();
-                v.last_modified = Utc::now();
-                v.modified_by = current_user!();
-            }
-        }
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 struct Variable {
-    name: String,
     value: String,
     last_modified: DateTime<Utc>,
     modified_by: Option<String>,
@@ -2052,7 +2077,6 @@ struct Variable {
 impl Default for Variable {
     fn default() -> Self {
         Self {
-            name: String::new(),
             value: String::new(),
             last_modified: Utc::now(),
             modified_by: current_user!(),
@@ -2061,13 +2085,13 @@ impl Default for Variable {
 }
 
 impl Variable {
-    fn new(name: String, value: String) -> Self {
+    fn new(value: String) -> Self {
         Self {
-            name,
             value,
             ..Default::default()
         }
     }
+
     fn relative_time(&self) -> String {
         let duration = Utc::now().signed_duration_since(&self.last_modified);
         if duration.num_seconds() < 60 {
