@@ -11,7 +11,7 @@ use iced_core::{
 use iced_core::{keyboard, mouse};
 
 /// A frame that displays an image with the ability to zoom in/out and pan.
-pub struct Viewer<Handle> {
+pub struct Viewer<Handle, Message> {
     padding: f32,
     width: Length,
     height: Length,
@@ -21,9 +21,11 @@ pub struct Viewer<Handle> {
     handle: Handle,
     filter_method: FilterMethod,
     content_fit: ContentFit,
+    on_pageup: Option<Message>,
+    on_pagedown: Option<Message>,
 }
 
-impl<Handle> Viewer<Handle> {
+impl<Handle, Message> Viewer<Handle, Message> {
     /// Creates a new [`Viewer`] with the given [`State`].
     pub fn new<T: Into<Handle>>(handle: T) -> Self {
         Viewer {
@@ -36,7 +38,19 @@ impl<Handle> Viewer<Handle> {
             scale_step: 0.02,
             filter_method: FilterMethod::default(),
             content_fit: ContentFit::default(),
+            on_pageup: None,
+            on_pagedown: None,
         }
+    }
+
+    pub fn on_pageup(mut self, msg: Message) -> Self {
+        self.on_pageup = Some(msg);
+        self
+    }
+
+    pub fn on_pagedown(mut self, msg: Message) -> Self {
+        self.on_pagedown = Some(msg);
+        self
     }
 
     /// Sets the [`FilterMethod`] of the [`Viewer`].
@@ -95,10 +109,11 @@ impl<Handle> Viewer<Handle> {
     }
 }
 
-impl<Message, Theme, Renderer, Handle> Widget<Message, Theme, Renderer> for Viewer<Handle>
+impl<Message, Theme, Renderer, Handle> Widget<Message, Theme, Renderer> for Viewer<Handle, Message>
 where
     Renderer: image::Renderer<Handle = Handle>,
     Handle: Clone,
+    Message: Clone,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -161,6 +176,18 @@ where
         let bounds = layout.bounds();
 
         match event {
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(keyboard::key::Named::PageUp),
+                ..
+            }) if let Some(f) = &self.on_pageup => {
+                shell.publish(f.clone());
+            }
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(keyboard::key::Named::PageDown),
+                ..
+            }) if let Some(f) = &self.on_pagedown => {
+                shell.publish(f.clone());
+            }
             Event::Keyboard(keyboard::Event::KeyReleased {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
@@ -399,14 +426,14 @@ impl State {
     }
 }
 
-impl<'a, Message, Theme, Renderer, Handle> From<Viewer<Handle>>
+impl<'a, Message, Theme, Renderer, Handle> From<Viewer<Handle, Message>>
     for Element<'a, Message, Theme, Renderer>
 where
     Renderer: 'a + image::Renderer<Handle = Handle>,
-    Message: 'a,
+    Message: Clone + 'a,
     Handle: Clone + 'a,
 {
-    fn from(viewer: Viewer<Handle>) -> Element<'a, Message, Theme, Renderer> {
+    fn from(viewer: Viewer<Handle, Message>) -> Element<'a, Message, Theme, Renderer> {
         Element::new(viewer)
     }
 }

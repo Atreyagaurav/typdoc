@@ -22,6 +22,7 @@ use typst_layout::PagedDocument;
 use zip::ZipWriter;
 use zip::read::ZipArchive;
 use zip::write::FileOptions;
+mod drag_and_drop;
 mod error;
 mod icons;
 mod viewer;
@@ -144,6 +145,10 @@ impl State {
             Some(Query::EditTemplate(c, b)) => Some((c, b)),
             _ => None,
         }
+    }
+
+    fn refresh_engine(&mut self) {
+        self.engine = Some(self.project.typst_engine(self.project.template.clone()));
     }
 }
 
@@ -547,6 +552,8 @@ enum Message {
     RenameAlternative,
     AlternativeSelect(String),
     StartEdit(usize, bool),
+    MoveVariableUp(usize),
+    MoveVariableDown(usize),
     EditVariableField(String),
     SubmitVariableEdit,
     NewVariable,
@@ -558,6 +565,7 @@ enum Message {
     DownloadResourceTo(usize, Option<PathBuf>),
     UploadResource,
     UploadFiles(Option<Vec<PathBuf>>),
+    DropFile(PathBuf),
     CSVExportStart,
     CSVImportStart,
     CSVExport(Option<PathBuf>),
@@ -715,6 +723,10 @@ impl State {
                 self.engine
                     .replace(self.project.typst_engine(self.project.template.clone()));
             }
+            Message::DropFile(fname) => {
+                self.project.add_resource(fname);
+                self.refresh_engine();
+            }
             Message::RefreshPage => {
                 let vars = self.project.variables.typst_dict();
                 let output = if let Some((cont, _)) = self.edit_template() {
@@ -829,8 +841,7 @@ impl State {
                     }
                     Query::EditTemplate(content, _) => {
                         self.project.template = content.text();
-                        self.engine =
-                            Some(self.project.typst_engine(self.project.template.clone()));
+                        self.refresh_engine();
                     }
                     Query::EditDescription(content) => {
                         self.project.metadata.description = content.text();
@@ -838,6 +849,7 @@ impl State {
                     Query::EditResource(filename, content) => {
                         self.project.resources[&filename]
                             .update(content.text().as_bytes().to_vec());
+                        self.refresh_engine();
                     }
                     Query::ExportFile(opt) => {
                         let pages = parse_pages(opt.pages.trim());
@@ -1124,6 +1136,12 @@ impl State {
                     }
                 }
             }
+            Message::MoveVariableDown(ind) => {
+                self.project.variables.move_var_down(ind);
+            }
+            Message::MoveVariableUp(ind) => {
+                self.project.variables.move_var_up(ind);
+            }
             Message::SplitMoved(f) => {
                 self.split_at = f;
             }
@@ -1201,13 +1219,15 @@ impl State {
                             .on_submit(Message::SubmitVariableEdit)
                             .width(Length::FillPortion(2))
                             .into(),
-                        _ if self.query.is_some() => container(ellipsized_text(k))
-                            .padding(5)
-                            .style(container::bordered_box)
-                            .width(Length::FillPortion(2))
-                            .into(),
+                        _ if self.query.is_some() => {
+                            container(ellipsized_text(k).wrapping(text::Wrapping::None))
+                                .padding(5)
+                                .style(container::bordered_box)
+                                .width(Length::FillPortion(2))
+                                .into()
+                        }
                         _ => mouse_area(
-                            container(ellipsized_text(k))
+                            container(ellipsized_text(k).wrapping(text::Wrapping::None))
                                 .padding(5)
                                 .style(container::bordered_box)
                                 .width(Length::FillPortion(2)),
@@ -1233,10 +1253,12 @@ impl State {
                         .placeholder("Type"),
                         name,
                         tooltip(
-                            container(ellipsized_text(v.relative_time()))
-                                .padding(5)
-                                .style(container::bordered_box)
-                                .width(Length::FillPortion(1)),
+                            container(
+                                ellipsized_text(v.relative_time()).wrapping(text::Wrapping::None)
+                            )
+                            .padding(5)
+                            .style(container::bordered_box)
+                            .width(Length::FillPortion(1)),
                             container(text(v.modified_by())).style(container::rounded_box),
                             tooltip::Position::Top,
                         ),
@@ -1274,14 +1296,18 @@ impl State {
                 ]
                 .spacing(5),
                 row![
-                    ellipsized_text("Project Name:").width(Length::FillPortion(1)),
+                    ellipsized_text("Project Name:")
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::FillPortion(1)),
                     text_input("Name", &self.project.metadata.name)
                         .on_input(Message::ProjectNameChange)
                         .width(Length::FillPortion(3))
                 ]
                 .width(Length::Fill),
                 row![
-                    ellipsized_text("Description:").width(Length::FillPortion(1)),
+                    ellipsized_text("Description:")
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::FillPortion(1)),
                     if self.project.metadata.description.contains("\n") {
                         row![
                             tooltip(
@@ -1323,7 +1349,9 @@ impl State {
                     }
                 ],
                 row![
-                    ellipsized_text("Alternative:").width(Length::FillPortion(1)),
+                    ellipsized_text("Alternative:")
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::FillPortion(1)),
                     row![
                         pick_list(
                             self.project.variables.alt_list.as_ref(),
@@ -1348,7 +1376,7 @@ impl State {
                 ]
                 .width(Length::Fill),
                 row![
-                    ellipsized_text("Variables"),
+                    ellipsized_text("Variables").wrapping(text::Wrapping::None),
                     icons::action(
                         icons::double_up_icon(),
                         "Export Alternatives as CSV",
@@ -1382,16 +1410,24 @@ impl State {
                         self.query.is_none().then(|| Message::UploadResource)
                     ),
                 ],
-                container(
-                    scrollable(
-                        iced::widget::Column::from_vec(resources)
-                            .spacing(10)
-                            .width(Length::Fill)
+                // Wayland does not have it implemented yet, so hopefully it works on other systems
+                // might as well make a custom widget that has file browser capabilities
+                drag_and_drop::DropArea::new(
+                    container(
+                        scrollable(
+                            iced::widget::Column::from_vec(resources)
+                                .spacing(10)
+                                .width(Length::Fill)
+                        )
+                        .height(Length::FillPortion(1))
                     )
-                    .height(Length::FillPortion(1))
+                    .style(container::bordered_box)
+                    .padding(5),
+                    container(text("Drop file"))
+                        .height(Length::Fill)
+                        .width(Length::Fill)
                 )
-                .style(container::bordered_box)
-                .padding(5),
+                .on_drop(Message::DropFile),
                 row![
                     button("Show Defaults").on_press(Message::ShowDefault),
                     horizontal().width(Length::Fill),
@@ -1459,6 +1495,8 @@ impl State {
         match &self.page {
             Ok(p) => viewer::Viewer::new(p.handle())
                 .content_fit(iced::ContentFit::Contain)
+                .on_pageup(Message::PreviousPage)
+                .on_pagedown(Message::NextPage)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
@@ -1485,11 +1523,13 @@ impl Default for TypDocVersion {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Project {
+    #[serde(default)]
     version: TypDocVersion,
     metadata: Metadata,
     #[serde(skip)]
     template: String,
     template_info: TemplateInfo,
+    #[serde(default)]
     variables: Variables,
     resources: IndexMap<String, Resource>,
     export_options: Option<ExportOptions>,
@@ -1744,10 +1784,14 @@ struct Metadata {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Variables {
+    #[serde(default)]
     defaults: IndexMap<String, Variable>,
+    #[serde(default)]
     alternatives: IndexMap<String, HashMap<String, Variable>>,
     // redundancy for the pick_list
+    #[serde(default)]
     alt_list: Vec<String>,
+    #[serde(default)]
     current: Option<String>,
 }
 
@@ -1816,6 +1860,17 @@ impl Variables {
             }
         }
         false
+    }
+
+    fn move_var_up(&mut self, index: usize) {
+        if index > 1 {
+            self.defaults.move_index(index, index - 1);
+        }
+    }
+    fn move_var_down(&mut self, index: usize) {
+        if (index + 1) < self.defaults.len() {
+            self.defaults.move_index(index, index + 1);
+        }
     }
 
     fn rename_alt(&mut self, old: &str, new: &str) -> bool {
@@ -1945,28 +2000,53 @@ impl Variables {
                 .iter()
                 .enumerate()
                 .map(|(i, (k, v))| {
-                    let var = container(ellipsized_text(k).style(text::primary))
-                        .padding(5)
-                        .style(container::bordered_box)
-                        .width(Length::FillPortion(1));
+                    let var = container(
+                        ellipsized_text(k)
+                            .wrapping(text::Wrapping::None)
+                            .style(text::primary),
+                    )
+                    .padding(5)
+                    .style(container::bordered_box)
+                    .width(Length::FillPortion(1));
                     [
                         mouse_area(var).on_press(Message::StartEdit(i, true)).into(),
                         mouse_area(
-                            container(ellipsized_text(&v.value).style(text::primary))
-                                .padding(5)
-                                .style(container::bordered_box)
-                                .width(Length::FillPortion(3)),
+                            container(
+                                ellipsized_text(&v.value)
+                                    .wrapping(text::Wrapping::None)
+                                    .style(text::primary),
+                            )
+                            .padding(5)
+                            .style(container::bordered_box)
+                            .width(Length::FillPortion(2)),
                         )
                         .on_press(Message::StartEdit(i, false))
                         .into(),
-                        tooltip(
-                            container(ellipsized_text(v.relative_time()))
+                        row![
+                            icons::action(
+                                icons::up_icon(),
+                                "Move variable up",
+                                Some(Message::MoveVariableUp(i)),
+                            ),
+                            icons::action(
+                                icons::down_icon(),
+                                "Move variable down",
+                                Some(Message::MoveVariableDown(i)),
+                            ),
+                            tooltip(
+                                container(
+                                    ellipsized_text(v.relative_time())
+                                        .wrapping(text::Wrapping::None)
+                                )
                                 .padding(5)
                                 .style(container::bordered_box)
                                 .width(Length::FillPortion(1)),
-                            container(text(v.modified_by())).style(container::rounded_box),
-                            tooltip::Position::Top,
-                        )
+                                container(text(v.modified_by())).style(container::rounded_box),
+                                tooltip::Position::Top,
+                            )
+                        ]
+                        .width(Length::FillPortion(1))
+                        .spacing(10)
                         .into(),
                     ]
                 })
@@ -1982,28 +2062,38 @@ impl Variables {
                         .map(|v| (true, v))
                         .unwrap_or((false, vdef));
                     [
-                        container(ellipsized_text(k).style(text::secondary))
-                            .padding(5)
-                            .style(container::bordered_box)
-                            .width(Length::FillPortion(1))
-                            .into(),
+                        container(
+                            ellipsized_text(k)
+                                .wrapping(text::Wrapping::None)
+                                .style(text::secondary),
+                        )
+                        .padding(5)
+                        .style(container::bordered_box)
+                        .width(Length::FillPortion(1))
+                        .into(),
                         mouse_area(
-                            container(ellipsized_text(&val.value).style(if contains {
-                                text::primary
-                            } else {
-                                text::secondary
-                            }))
+                            container(
+                                ellipsized_text(&val.value)
+                                    .wrapping(text::Wrapping::None)
+                                    .style(if contains {
+                                        text::primary
+                                    } else {
+                                        text::secondary
+                                    }),
+                            )
                             .padding(5)
                             .style(container::bordered_box)
-                            .width(Length::FillPortion(3)),
+                            .width(Length::FillPortion(2)),
                         )
                         .on_press(Message::StartEdit(i, false))
                         .into(),
                         tooltip(
-                            container(ellipsized_text(val.relative_time()))
-                                .padding(5)
-                                .style(container::bordered_box)
-                                .width(Length::FillPortion(1)),
+                            container(
+                                ellipsized_text(val.relative_time()).wrapping(text::Wrapping::None),
+                            )
+                            .padding(5)
+                            .style(container::bordered_box)
+                            .width(Length::FillPortion(1)),
                             container(text(val.modified_by())).style(container::rounded_box),
                             tooltip::Position::Top,
                         )
@@ -2026,7 +2116,7 @@ impl Variables {
                     .id("currentEdit")
                     .on_input(Message::EditVariableField)
                     .on_submit(Message::SubmitVariableEdit)
-                    .width(Length::FillPortion(3))
+                    .width(Length::FillPortion(2))
                     .into();
             }
         }
@@ -2035,16 +2125,20 @@ impl Variables {
             // If there is empty variable, then we can't add more empty ones
             vars.push([
                 mouse_area(
-                    container(ellipsized_text("+ New").color(Color::WHITE.scale_alpha(0.4)))
-                        .padding(5)
-                        .style(container::bordered_box)
-                        .width(Length::FillPortion(1)),
+                    container(
+                        ellipsized_text("+ New")
+                            .wrapping(text::Wrapping::None)
+                            .color(Color::WHITE.scale_alpha(0.4)),
+                    )
+                    .padding(5)
+                    .style(container::bordered_box)
+                    .width(Length::FillPortion(1)),
                 )
                 .on_press(Message::NewVariable)
                 .into(),
                 container(horizontal())
                     .padding(5)
-                    .width(Length::FillPortion(3))
+                    .width(Length::FillPortion(2))
                     .into(),
                 container(horizontal())
                     .padding(5)
