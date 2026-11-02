@@ -93,16 +93,21 @@ impl State {
     fn new() -> (Self, Task<Message>) {
         let args: Vec<String> = std::env::args().skip(1).collect();
         match args.as_slice() {
-            [] => (
-                State {
-                    pix_pt: 2.2,
-                    ..Default::default()
-                },
-                Task::none(),
-            ),
+            [] => {
+                let mut project: Project = Default::default();
+                project.variables.sync();
+                (
+                    State {
+                        pix_pt: 2.2,
+                        project,
+                        ..Default::default()
+                    },
+                    Task::none(),
+                )
+            }
             [path] => {
                 let ext = Path::new(path).extension().map(|s| s.to_string_lossy());
-                let project = match ext.as_deref() {
+                let mut project = match ext.as_deref() {
                     Some("typdoc") | Some("zip") => {
                         Project::from_typdoc_file(path.as_ref()).unwrap()
                     }
@@ -115,6 +120,7 @@ impl State {
                     }
                 };
                 let engine = Some(project.typst_engine(project.template.clone()));
+                project.variables.sync();
                 (
                     State {
                         project,
@@ -376,7 +382,8 @@ impl Query {
             Query::NewAlternative(name, from) => (
                 "Add a new Alternative",
                 row![
-                    text_input("Name:", &name).on_input(Message::QueryStringEdit),
+                    text_input("Name:", &name).on_input(Message::QueryStringEdit)
+                            .on_submit(Message::SubmitQuery),
                     pick_list(alts, from.as_ref(), Message::QueryDropDownChanged),
                 ]
                 .width(Length::FillPortion(2))
@@ -547,7 +554,6 @@ enum Message {
     ProjectNameChange(String),
     ProjectDescriptionChange(String),
     MultiLineDescription,
-    ShowDefault,
     NewAlternative,
     RenameAlternative,
     AlternativeSelect(String),
@@ -637,6 +643,7 @@ impl State {
             }
             Message::OpenFile(Some(path)) => {
                 self.project = Project::from_typdoc_file(&path).unwrap();
+                self.project.variables.sync();
                 self.filepath = Some(path);
                 self.query = None;
                 self.editing = None;
@@ -834,9 +841,15 @@ impl State {
                 };
                 match q {
                     Query::NewAlternative(name, from) => {
+                        if name.is_empty() {
+                            return Task::none();
+                        }
                         self.project.variables.new_alternative(name, from);
                     }
                     Query::RenameAlternative(old, name) => {
+                        if name.is_empty() {
+                            return Task::none();
+                        }
                         self.project.variables.rename_alt(&old, &name);
                     }
                     Query::EditTemplate(content, _) => {
@@ -910,7 +923,7 @@ impl State {
             }
             Message::QueryDropDownChanged(v) => {
                 if let Some(Query::NewAlternative(_, from)) = &mut self.query {
-                    *from = Some(v);
+                    *from = (!v.is_empty()).then(|| v);
                 }
             }
             Message::QueryStringEdit(val) => {
@@ -1006,10 +1019,6 @@ impl State {
             Message::ProjectDescriptionChange(desc) => {
                 self.project.metadata.description = desc;
             }
-            Message::ShowDefault => {
-                self.project.variables.current = None;
-                return Task::done(Message::RefreshPage);
-            }
             Message::NewAlternative => {
                 self.query = Some(Query::NewAlternative(
                     String::new(),
@@ -1068,7 +1077,7 @@ impl State {
             }
             Message::AlternativeSelect(alt) => {
                 if self.finish_editing() {
-                    self.project.variables.current = Some(alt);
+                    self.project.variables.current = (!alt.is_empty()).then(|| alt);
                     return Task::done(Message::RefreshPage);
                 }
             }
@@ -1429,7 +1438,6 @@ impl State {
                 )
                 .on_drop(Message::DropFile),
                 row![
-                    button("Show Defaults").on_press(Message::ShowDefault),
                     horizontal().width(Length::Fill),
                     button("Edit Template")
                         .on_press_maybe(self.query.is_none().then(|| Message::EditTemplate)),
@@ -1796,6 +1804,18 @@ struct Variables {
 }
 
 impl Variables {
+    fn sync(&mut self) {
+        self.alt_list = vec![""]
+            .into_iter()
+            .chain(self.alternatives.keys().map(|s| s.as_str()))
+            .map(|s| s.to_string())
+            .collect();
+        if let Some(c) = self.current.take() {
+            if self.alternatives.contains_key(&c) {
+                self.current = Some(c);
+            }
+        }
+    }
     fn new_alternative(&mut self, name: String, from: Option<String>) -> bool {
         if self.alternatives.contains_key(&name) {
             return false;
