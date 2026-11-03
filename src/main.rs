@@ -498,11 +498,17 @@ impl Query {
 		text("TypDoc is a Typst based document format, the document consists of a template (written in typst) with system variables that can be changed from the GUI. User can have multiple alternatives with different variables that can be edited separately. The document alternatives can be exported to PNGs, SVGs, and PDFs."),
 		// TODO: add info about variables, how to use them in template, alternatives, exports, PDF preview, etc
 		text("Typst is a markup language, similar to Markdown, \"designed to be as powerful as LaTeX while being much easier to learn and use.\" Its compiler is incremental and function calls are memoized for quick update of the document preview."),
-		text("Please refer to the typst website (https://typst.app/) for more details on typst and online manual. A PDF manual for typst 0.15.1 is distributed with this application."),
+		text("Quick Help:").size(14),
+		text("Variables are available in the template inside the `sys.inputs` dictionary. The values are always string type, you can parse it in the typst code either to simple formats, or a complex data type using functions like json. Refer to the typst system variables for more details (https://typst.app/docs/reference/foundations/sys)"),
+		text("Please refer to the typst website (https://typst.app/) for more details on typst and to browse the online manual. A PDF manual for typst 0.15.1 is distributed with this application."),
 	    ].spacing(10).into(), false),
             Query::Info => (
                 "TypDoc - Typst Based Document Format",
-                row![text("help")].into(),
+                column![
+		    text("Written by Gaurav Atreya"),
+		    text("Source: https://github.com/Atreyagaurav/typdoc"),
+		    text("Typst version: 0.15.1")
+		].spacing(20).into(),
                 false,
             ),
         };
