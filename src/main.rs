@@ -7,7 +7,7 @@ use iced::widget::{
 };
 use iced::{Color, Length, Task};
 use iced_palace::widget::{ellipsized_text, labeled_slider};
-use iced_split::vertical_split;
+use iced_split::{horizontal_split, vertical_split};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -68,7 +68,8 @@ struct State {
     page: Result<image::Allocation, error::TypstError>,
     curr_page: usize,
     pix_pt: f64,
-    split_at: f32,
+    vt_split_at: f32,
+    hz_split_at: f32,
     query: Option<Query>,
 }
 
@@ -83,7 +84,8 @@ impl Default for State {
             page: Err(error::TypstError::default()),
             curr_page: 0,
             pix_pt: 2.2,
-            split_at: 0.5,
+            vt_split_at: 0.5,
+            hz_split_at: 0.5,
             query: None,
         }
     }
@@ -106,6 +108,7 @@ impl State {
                 )
             }
             [path] => {
+                std::env::set_current_dir(path).unwrap();
                 let ext = Path::new(path).extension().map(|s| s.to_string_lossy());
                 let mut project = match ext.as_deref() {
                     Some("typdoc") | Some("zip") => {
@@ -585,7 +588,8 @@ enum Message {
     NextPage,
     PreviousPage,
     PageChange(String),
-    SplitMoved(f32),
+    VtSplitMoved(f32),
+    HzSplitMoved(f32),
     Allocated(Result<image::Allocation, image::Error>),
 }
 
@@ -675,6 +679,7 @@ impl State {
             }
             Message::SaveAsFile(Some(path)) => {
                 self.project.save_file(&path).unwrap();
+                std::env::set_current_dir(&path).unwrap();
                 self.filepath = Some(path);
             }
             Message::CSVExportStart => {
@@ -1157,8 +1162,11 @@ impl State {
             Message::MoveVariableUp(ind) => {
                 self.project.variables.move_var_up(ind);
             }
-            Message::SplitMoved(f) => {
-                self.split_at = f;
+            Message::VtSplitMoved(f) => {
+                self.vt_split_at = f;
+            }
+            Message::HzSplitMoved(f) => {
+                self.hz_split_at = f;
             }
             Message::Allocated(Ok(img)) => self.page = Ok(img),
             _ => (),
@@ -1171,8 +1179,8 @@ impl State {
             vertical_split(
                 self.left_pane(),
                 self.right_pane(),
-                self.split_at,
-                Message::SplitMoved,
+                self.vt_split_at,
+                Message::VtSplitMoved,
             ),
             row![
                 tooltip(
@@ -1288,7 +1296,51 @@ impl State {
                     .into()
                 })
                 .collect();
-
+            let vars_and_resources: Element<_> = horizontal_split(
+                container(
+                    scrollable(self.project.variables.view(&self.editing))
+                        .height(Length::FillPortion(1)),
+                )
+                .style(container::bordered_box)
+                .padding(5),
+                column![
+                    row![
+                        text("Resources"),
+                        horizontal().width(Length::Fill),
+                        icons::action(
+                            icons::add_new_icon(),
+                            "Create a new text resource",
+                            Some(Message::NewTextResource)
+                        ),
+                        icons::action(
+                            icons::upload_icon(),
+                            "Upload Resources",
+                            self.query.is_none().then(|| Message::UploadResource)
+                        ),
+                    ],
+                    // Wayland does not have it implemented yet, so hopefully it works on other systems
+                    // might as well make a custom widget that has file browser capabilities
+                    drag_and_drop::DropArea::new(
+                        container(
+                            scrollable(
+                                iced::widget::Column::from_vec(resources)
+                                    .spacing(10)
+                                    .width(Length::Fill)
+                            )
+                            .height(Length::FillPortion(1))
+                        )
+                        .style(container::bordered_box)
+                        .padding(5),
+                        container(text("Drop file"))
+                            .height(Length::Fill)
+                            .width(Length::Fill)
+                    )
+                    .on_drop(Message::DropFile),
+                ],
+                self.hz_split_at,
+                Message::HzSplitMoved,
+            )
+            .into();
             column![
                 row![
                     icons::action(
@@ -1405,44 +1457,7 @@ impl State {
                     )
                 ]
                 .spacing(5),
-                container(
-                    scrollable(self.project.variables.view(&self.editing))
-                        .height(Length::FillPortion(1))
-                )
-                .style(container::bordered_box)
-                .padding(5),
-                row![
-                    text("Resources"),
-                    horizontal().width(Length::Fill),
-                    icons::action(
-                        icons::add_new_icon(),
-                        "Create a new text resource",
-                        Some(Message::NewTextResource)
-                    ),
-                    icons::action(
-                        icons::upload_icon(),
-                        "Upload Resources",
-                        self.query.is_none().then(|| Message::UploadResource)
-                    ),
-                ],
-                // Wayland does not have it implemented yet, so hopefully it works on other systems
-                // might as well make a custom widget that has file browser capabilities
-                drag_and_drop::DropArea::new(
-                    container(
-                        scrollable(
-                            iced::widget::Column::from_vec(resources)
-                                .spacing(10)
-                                .width(Length::Fill)
-                        )
-                        .height(Length::FillPortion(1))
-                    )
-                    .style(container::bordered_box)
-                    .padding(5),
-                    container(text("Drop file"))
-                        .height(Length::Fill)
-                        .width(Length::Fill)
-                )
-                .on_drop(Message::DropFile),
+                vars_and_resources,
                 row![
                     horizontal().width(Length::Fill),
                     button("Edit Template")
@@ -1496,7 +1511,8 @@ impl State {
                     ),
                 ]
                 .spacing(5),
-                self.page()
+                container(self.page()).style(|t| container::Style::default()
+                    .background(t.extended_palette().secondary.strong.color))
             ]
             .padding(10)
             .spacing(25)
