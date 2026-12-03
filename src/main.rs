@@ -149,9 +149,9 @@ impl State {
         }
     }
 
-    fn edit_template(&self) -> Option<(&Content, &bool)> {
+    fn edit_template(&self) -> Option<(&Content, &bool, &TemplateInfo)> {
         match &self.query {
-            Some(Query::EditTemplate(c, b)) => Some((c, b)),
+            Some(Query::EditTemplate(c, b, i)) => Some((c, b, i)),
             _ => None,
         }
     }
@@ -370,13 +370,14 @@ struct PreviewSettings {
 enum Query {
     NewAlternative(String, Option<String>),
     RenameAlternative(String, String),
-    EditTemplate(Content, bool),
+    EditTemplate(Content, bool, TemplateInfo),
     EditDescription(text_editor::Content),
     EditResource(String, text_editor::Content),
     ExportFile(ExportOptions),
     PreviewSettings(PreviewSettings),
     Help,
     Info,
+    Confirmation(String, bool, Message),
 }
 
 impl Query {
@@ -414,7 +415,7 @@ impl Query {
                 true,
             ),
             // Edit template goes to left pane, so this is never used
-            Query::EditTemplate(_, _) => {
+            Query::EditTemplate(_, _, _) => {
                 panic!("This should not be used when editing template")
             }
             Query::EditResource(filename, content) => (
@@ -514,6 +515,14 @@ impl Query {
 		].spacing(20).into(),
                 false,
             ),
+            Query::Confirmation(msg, save, _) => (
+                "Are you sure? This action can not be undone",
+                column![
+		    text(msg),
+		    checkbox(*save).label("Save Project before this Action"),
+		].spacing(20).into(),
+                true,
+            ),
         };
         let resolve_btns = if yesno {
             row![
@@ -552,6 +561,8 @@ enum Message {
     PreviewSettings,
     TemplateEditorAction(Action),
     TextEditorAction(text_editor::Action),
+    LockTemplate,
+    UnlockTemplate,
     QueryStringEdit(String),
     QueryString2Edit(String),
     QueryDropDownChanged(String),
@@ -567,6 +578,7 @@ enum Message {
     RenameAlternative,
     AlternativeSelect(String),
     StartEdit(usize, bool),
+    DeleteVariable(usize, bool),
     MoveVariableUp(usize),
     MoveVariableDown(usize),
     EditVariableField(String),
@@ -575,7 +587,7 @@ enum Message {
     StartExport,
     EditResource(usize),
     RenameResource(usize),
-    DeleteResource(usize),
+    DeleteResource(usize, bool),
     DownloadResource(usize),
     DownloadResourceTo(usize, Option<PathBuf>),
     UploadResource,
@@ -590,6 +602,7 @@ enum Message {
     PageChange(String),
     VtSplitMoved(f32),
     HzSplitMoved(f32),
+    CopyError,
     Allocated(Result<image::Allocation, image::Error>),
 }
 
@@ -662,8 +675,13 @@ impl State {
                 return Task::done(Message::RefreshPage);
             }
             Message::SaveProject => {
-                if let Some((cont, _)) = self.edit_template() {
-                    self.project.template = cont.text();
+                if let Some((cont, ti)) =
+                    self.edit_template().map(|(c, _, i)| (c.text(), i.clone()))
+                {
+                    self.project.template_info = ti;
+                    self.project.template = cont;
+                    self.project.template_info.last_modified = Utc::now();
+                    self.project.template_info.modified_by = current_user!().unwrap_or_default();
                 }
                 if let Some(path) = &self.filepath {
                     self.project.save_file(path).unwrap();
@@ -681,6 +699,11 @@ impl State {
                 self.project.save_file(&path).unwrap();
                 std::env::set_current_dir(&path).unwrap();
                 self.filepath = Some(path);
+            }
+            Message::CopyError => {
+                if let Err(e) = &self.page {
+                    return iced::clipboard::write(e.no_color_string());
+                }
             }
             Message::CSVExportStart => {
                 return Task::perform(save_file_dialog("variables.csv".into()), Message::CSVExport);
@@ -730,7 +753,16 @@ impl State {
                 )
                 .unwrap();
             }
-            Message::DeleteResource(ind) => {
+            Message::DeleteResource(ind, false) => {
+                if let Some(name) = self.project.resources.get_index(ind).map(|k| k.0) {
+                    self.query = Some(Query::Confirmation(
+                        format!("Delete this resource: {name}"),
+                        false,
+                        Message::DeleteResource(ind, true),
+                    ));
+                }
+            }
+            Message::DeleteResource(ind, true) => {
                 _ = self.project.resources.shift_remove_index(ind);
             }
             Message::UploadFiles(None) => (),
@@ -747,7 +779,7 @@ impl State {
             }
             Message::RefreshPage => {
                 let vars = self.project.variables.typst_dict();
-                let output = if let Some((cont, _)) = self.edit_template() {
+                let output = if let Some((cont, _, _)) = self.edit_template() {
                     let eng = self.project.typst_engine(cont.text());
                     error::compile_typst(&eng, vars)
                 } else {
@@ -863,8 +895,11 @@ impl State {
                         }
                         self.project.variables.rename_alt(&old, &name);
                     }
-                    Query::EditTemplate(content, _) => {
+                    Query::EditTemplate(content, _, mut ti) => {
                         self.project.template = content.text();
+                        ti.last_modified = Utc::now();
+                        ti.modified_by = current_user!().unwrap_or_default();
+                        self.project.template_info = ti;
                         self.refresh_engine();
                     }
                     Query::EditDescription(content) => {
@@ -919,6 +954,13 @@ impl State {
                         self.pix_pt = set.pix_pt;
                     }
                     Query::Help | Query::Info => return Task::none(),
+                    Query::Confirmation(_, save, msg) => {
+                        return if save {
+                            Task::batch([Task::done(Message::SaveProject), Task::done(msg)])
+                        } else {
+                            Task::done(msg)
+                        };
+                    }
                 };
                 return Task::done(Message::RefreshPage);
             }
@@ -993,17 +1035,38 @@ impl State {
                         opt.export_all = val;
                         self.query = Some(Query::ExportFile(opt));
                     }
-                    Some(Query::EditTemplate(cont, _)) => {
-                        self.query = Some(Query::EditTemplate(cont, val));
+                    Some(Query::EditTemplate(cont, _, ti)) => {
+                        self.query = Some(Query::EditTemplate(cont, val, ti));
                     }
                     q => {
                         self.query = q;
                     }
                 };
             }
+            Message::LockTemplate => {
+                match &mut self.query {
+                    Some(Query::EditTemplate(_, _, info)) => {
+                        info.locked = true;
+                        info.last_modified = Utc::now();
+                        info.modified_by = current_user!().unwrap_or_default();
+                    }
+                    _ => (),
+                };
+            }
+            Message::UnlockTemplate => {
+                match &mut self.query {
+                    Some(Query::EditTemplate(_, _, info)) => {
+                        info.locked = false;
+                    }
+                    _ => (),
+                };
+            }
             Message::TemplateEditorAction(act) => {
                 match &mut self.query {
-                    Some(Query::EditTemplate(content, update)) => {
+                    Some(Query::EditTemplate(content, update, info)) => {
+                        if info.locked && act.is_edit() {
+                            return Task::none();
+                        }
                         let update = *update && act.is_edit();
                         content.perform(act);
                         if update {
@@ -1072,6 +1135,7 @@ impl State {
                 self.query = Some(Query::EditTemplate(
                     Content::with_text(&self.project.template),
                     true,
+                    self.project.template_info.clone(),
                 ));
             }
             Message::EditResource(ind) => {
@@ -1198,7 +1262,16 @@ impl State {
     }
 
     fn left_pane<'a>(&'a self) -> Element<'a, Message> {
-        if let Some((content, update)) = self.edit_template() {
+        if let Some((content, update, info)) = self.edit_template() {
+            let status = if info.locked {
+                row![
+                    text(format!("Last Edited By: {}", &info.modified_by)),
+                    horizontal(),
+                    button("Unlock").on_press(Message::UnlockTemplate)
+                ]
+            } else {
+                row![horizontal(), button("Lock").on_press(Message::LockTemplate)]
+            };
             column![
                 text("Edit Typst Template"),
                 row![
@@ -1219,6 +1292,7 @@ impl State {
                     .on_action(Message::TemplateEditorAction)
                     .height(Length::Fill)
                     .width(Length::FillPortion(4)),
+                row![status],
             ]
             .width(Length::FillPortion(2))
             .spacing(10)
@@ -1289,7 +1363,7 @@ impl State {
                         icons::danger_action(
                             icons::trash_icon(),
                             "Delete",
-                            Some(Message::DeleteResource(i))
+                            Some(Message::DeleteResource(i, false))
                         ),
                     ]
                     .spacing(10)
@@ -1530,11 +1604,17 @@ impl State {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
-            Err(e) => Rich::with_spans(&e.errors)
-                .font(iced::font::Font::MONOSPACE)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
+            Err(e) => column![
+                row![
+                    horizontal(),
+                    button("Copy Error").on_press(Message::CopyError)
+                ],
+                Rich::with_spans(&e.errors)
+                    .font(iced::font::Font::MONOSPACE)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+            ]
+            .into(),
         }
     }
 }
@@ -1559,6 +1639,8 @@ struct Project {
     #[serde(skip)]
     template: String,
     template_info: TemplateInfo,
+    #[serde(default)]
+    locked_templates: Vec<String>,
     #[serde(default)]
     variables: Variables,
     resources: IndexMap<String, Resource>,
@@ -1803,6 +1885,9 @@ struct TemplateInfo {
     last_modified: DateTime<Utc>,
     /// The user that last modified the template
     modified_by: String,
+    /// Template is locked for editing
+    #[serde(default)]
+    locked: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -2074,6 +2159,14 @@ impl Variables {
                                 icons::down_icon(),
                                 "Move variable down",
                                 Some(Message::MoveVariableDown(i)),
+                            ),
+                            horizontal().width(10),
+                            icons::danger_action(
+                                icons::trash_icon(),
+                                "Delete",
+                                // TODO: unimplemented
+                                None,
+                                // Some(Message::DeleteVariable(i, false))
                             ),
                             tooltip(
                                 container(

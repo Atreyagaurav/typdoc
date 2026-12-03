@@ -36,6 +36,16 @@ pub struct TypstError {
     pub errors: Vec<Span<'static>>,
 }
 
+impl TypstError {
+    pub fn no_color_string(&self) -> String {
+        self.errors
+            .iter()
+            .map(|e| e.text.as_ref())
+            .collect::<Vec<&str>>()
+            .join("")
+    }
+}
+
 impl std::io::Write for TypstError {
     fn write(&mut self, buf: &[u8]) -> Result<usize, std::io::Error> {
         let txt = String::from_utf8_lossy(buf).to_string();
