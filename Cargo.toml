@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.*", features = ["serde"] }
 comemo = "0.5.1"
 csv = "1.4.0"
 iced = { version = "0.14.0", features = ["advanced", "highlighter", "image", "svg"] }

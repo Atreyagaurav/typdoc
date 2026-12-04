@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 use chrono::{DateTime, Local, Utc};
 use core::num::NonZero;
 use iced::Element;
